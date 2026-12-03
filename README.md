@@ -17,7 +17,7 @@ report is in [`REPORT_SUMMARY.md`](REPORT_SUMMARY.md).
 |---|---|
 | `scoring/` | Gemma zero-shot scorer and scripts that score every item of every benchmark predicate once. |
 | `tdb/` | The authors' ThalamusDB v1 code (MIT, see `tdb/LICENSE-thalamusdb`), adapted to read cached Gemma scores, plus the benchmark driver and the ABAE baseline. |
-| `analysis/` | `analyze.py` turns the result CSVs into every figure and table claim; the output is `results.md`. |
+| `analysis/` | `analyze.py` turns the result CSVs into every figure and table claim; the output is `results.md`. `netflix_label_agreement.py` and `audio_voices_check.py` check Gemma against human labels: the `review_label` column of the authors' `movies_with_reviews.csv` (which ThalamusDB never sees), and the AudioCaps captions. |
 | `data/scores/` | Gemma score caches (`idx`, `score`, `latency` per item), so the experiments can be rerun without a GPU. |
 | `logs/*.csv` | Raw per-run results (one row per query, configuration and method). |
 
@@ -102,6 +102,8 @@ bash tdb/run_cn_experiments.sh    # Craigslist and Netflix: main benchmark, abla
 bash tdb/run_fig11.sh             # Fig. 11 selectivity study (Craigslist)
 bash tdb/run_y_experiments.sh     # YouTube: main benchmark, ablations, Fig. 8 grid, ABAE
 .venv-tdb/bin/python analysis/analyze.py   # writes analysis/results.md
+.venv-tdb/bin/python analysis/netflix_label_agreement.py   # Gemma vs the IMDb review_label column
+.venv-tdb/bin/python analysis/audio_voices_check.py        # Gemma 3n "voices" vs AudioCaps captions
 ```
 
 ## Changes to the authors' code

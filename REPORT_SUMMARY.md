@@ -124,8 +124,9 @@ ratings join. With DuckDB 2.0 on an M5 Pro that join is fast (0.8% of runtime), 
 the first labels) already takes about 25 s, more than the paper's 10 s budget. Le and lE therefore stop with wide
 bounds. We kept the paper's 10 s budget rather than rescaling it, to stay faithful.
 
-**5.5 Audio model quality.** Gemma 3n is strong on speech but weak on environmental sound. On 100 AudioCaps clips
-it separates "voices" from non-voice clips with an AUC of 0.73, and it labels 88.7% of clips as containing voices.
+**5.5 Audio model quality.** Gemma 3n labels 88.7% of clips as containing voices, but only 48.4% of clips have an
+AudioCaps caption that mentions voices. Against those caption-derived labels, its score has an AUC of 0.62 over all
+46,040 clips (`analysis/audio_voices_check.py`).
 Because the simulated labels come from the same model, this does not affect what ThalamusDB is being tested on.
 It does make the YouTube audio predicate much less selective than in the paper.
 
