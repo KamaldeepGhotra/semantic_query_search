@@ -106,6 +106,36 @@ bash tdb/run_y_experiments.sh     # YouTube: main benchmark, ablations, Fig. 8 g
 .venv-tdb/bin/python analysis/audio_voices_check.py        # Gemma 3n "voices" vs AudioCaps captions
 ```
 
+## Extension A baseline: bounds against external labels (Netflix)
+
+Elsewhere in this repo the truth is Gemma's own yes/no, so Gemma is never wrong. `tdb/replay_bounds.py` replays
+unmodified ThalamusDB (`local` optimizer, simulated feedback still from Gemma score >= 0) on the 10 Netflix
+queries. It scores the bounds against human labels instead (by default the `review_label` column of the authors'
+`movies_with_reviews.csv`, which Gemma matches 90.7% of the time; see `analysis/netflix_label_agreement.py`), and makes no model calls: everything
+comes from `data/scores/`. Each run shuffles the item order, because ThalamusDB's uniform sampling walks item ids
+in order.
+
+```bash
+cd tdb
+../.venv-tdb/bin/python replay_bounds.py --runs 20                  # human review_label (default)
+# Other labels: CSV with item_id,label (item_id = row position in movies_with_reviews.csv; --key movieid works).
+../.venv-tdb/bin/python labels.py --check ../data/labels/LABELS.csv
+# Controlled test: synthetic placeholder (Gemma yes/no with seeded flips). NOT real labels.
+../.venv-tdb/bin/python labels.py --placeholder --fp 0.3 --fn 0
+../.venv-tdb/bin/python replay_bounds.py --labels ../data/labels/netflix_labels_PLACEHOLDER.csv
+```
+
+Outputs go to `logs/replay_<out>_{stops,curve,summary}.csv`:
+
+- `coverage_ext` is the share of runs where the external-label truth lies in the bounds at ThalamusDB's stop.
+- `coverage_gemma` is the same against Gemma's labels, as a sanity check; it should be about 1.
+- `width_rel` is (u - l)/(u + l) and `width_abs` is u - l.
+- `model_calls` counts the items scored, including profiling.
+- For the LIMIT query, `limit_precision_ext` is the share of returned rows that are truly positive.
+
+Any label file with `PLACEHOLDER` in its name triggers a warning banner and sets `labels_placeholder=True` in
+every output row.
+
 ## Changes to the authors' code
 
 The changes in `schema.py` are marked with `added` comments.
@@ -118,3 +148,31 @@ The changes in `schema.py` are marked with `added` comments.
 - `optimizer.py`: `cur_cost` and `cur_error` are now assigned before the runtime-constraint `break`. Without this,
   `UnboundLocalError` is raised when preprocessing alone exceeds the runtime budget.
 - The `streamlit` import is removed from `schema.py` and `nlfilter.py`.
+
+Added for Extension A. The first fix applies always. The other two apply only with `config_tdb.FIXES`
+(`replay_bounds.py --fixes`, also implied by `--variant-b`), so plain ThalamusDB is otherwise unchanged:
+
+- **Deterministic ordered processing (always on).** `schema.py` `get_sql_sids` used
+  `SELECT DISTINCT sid ... ORDER BY rating`. DuckDB runs that as `GROUP BY sid` with an arbitrary `first(rating)`
+  per movie, so identical runs scored different movies, and Netflix sum/avg bounds changed from run to run.
+  It now orders by the item's `max` (descending) or `min` (ascending) value, then by `sid`.
+- **Stop condition (`FIXES`).** Under an error target that can't be reached, the process loop switched to the
+  greedy optimizer and kept going.
+  - `optimizer.optimize` failed `assert len(possible_actions) > 0` once nothing was left.
+  - The local-search sequence builder kept adding feedback actions until `pow(2, feedback_cnt)` overflowed.
+  - Now `optimize` returns no actions, and the loop stops on that or after 10 actions that change nothing.
+  - The sequence builder stops when no action lowers the estimated error, and the split exponent is capped.
+  - Each run records `target_met` and `stop_reason`.
+- **Exact AVG bounds (`FIXES`).** `query_to_compute_error` used (sum_L / count_U, sum_U / count_L).
+  - That is loose, valid only for non-negative values, and can leave [min, max]: it gave an average rating
+    of 6.25 under Variant B.
+  - Its swap branch also exchanged the counts along with the sums.
+  - For a single NL predicate, it now computes the exact range over every S with L ⊆ S ⊆ U
+    (`schema.exact_avg_bounds`, from a value histogram of U \ L, `query.to_undecided_hist_sql`).
+  - The optimizer's AVG error *estimate* (`optimizer.bounds_agg`) is unchanged.
+- **Variant B (`config_tdb.VARIANT_B`, off by default).** Each processed item also gets a second-scorer check
+  (`data/scores/<task>.<SECOND_SCORER>.parquet`, SST-2 by default; see `scoring/score_netflix_second.py`).
+  - Items where Gemma (score ≥ 0) and the second scorer disagree are *disputed*: false in the lower bound and
+    true in the upper bound.
+  - This touches `nlfilter.py` (`compute_second` and the t/f/u sets), `schema.py` (a `disputed` column),
+    `query.py` (the bound predicates) and `nldbs.py` (loading the cache).

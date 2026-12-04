@@ -305,7 +305,8 @@ class CostOptimizer:
             # Find actions for this filter.
             action2cnt_process_fid = {action: cnt for action, cnt in action2cnt_process.items() if action[-1] == fid}
             # Find the number of splits.
-            nr_splits = pow(2, feedback_cnt)
+            # Added (FIXES): cap the exponent; an unreachable target can plan thousands of feedbacks (overflow).
+            nr_splits = pow(2, min(feedback_cnt, 60) if config_tdb.FIXES else feedback_cnt)
             diff = (nl_filter.upper - nl_filter.lower) / nr_splits
             # Iterate over each threshold.
             nrs_per_split = []
@@ -403,6 +404,7 @@ class CostOptimizer:
                 break
             max_improve = float("-inf")
             best_actions = []
+            seq_error = error  # added (FIXES): estimated error of the sequence so far
             meaningful_actions = CostOptimizer.meaningful_actions(possible_actions, nl_filters, action2cnt)
             for action in meaningful_actions:
                 modified = action2cnt.copy()
@@ -425,6 +427,9 @@ class CostOptimizer:
                 elif improve == max_improve:
                     best_actions.append(action)
             if not best_actions:
+                break
+            # Added (FIXES): stop building once no action lowers the estimated error (unreachable target).
+            if config_tdb.FIXES and constraint.metric == TDBMetric.ERROR and -max_improve >= seq_error - 1e-12:
                 break
             # if len(best_actions) > 1:
             #     print(f'WARNING: multiple best actions {max_improve}: {best_actions} {meaningful_actions}')
@@ -568,6 +573,8 @@ class CostOptimizer:
 
         possible_actions = self.get_all_possible_actions(len(nl_filters), len(query_info.query.cols))
         possible_actions = CostOptimizer.meaningful_actions(possible_actions, nl_filters, {})
+        if config_tdb.FIXES and not possible_actions:  # added (FIXES): nothing left; caller stops
+            return []
         assert len(possible_actions) > 0
         action_sets = itertools.combinations_with_replacement(possible_actions, look_ahead)
 

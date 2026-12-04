@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scoring"))
 import items  # noqa: E402
 
+import config_tdb  # noqa: E402
+
 from datatype import DataType  # noqa: E402
 from nlfilter import CachedProcessor  # noqa: E402
 from schema import NLDatabase, NLTable, NLColumn  # noqa: E402
@@ -33,16 +35,24 @@ CACHE_TASKS = {
 }
 
 
+def _load_cache(path, nr_total, task):
+    df = pd.read_parquet(path).sort_values("idx")
+    assert len(df) == nr_total and (df["idx"].to_numpy() == np.arange(nr_total)).all(), f"incomplete cache {task}"
+    return df["score"].to_numpy(), df["latency"].to_numpy()
+
+
 def processor(db, col, nr_total):
-    caches = {}
+    caches, second = {}, {}
     for pred, task in CACHE_TASKS[(db, col)].items():
         path = SCORES / f"{task}.parquet"
         if not path.exists():
             continue  # Predicate not scored (e.g. optional Fig. 11 predicates).
-        df = pd.read_parquet(path).sort_values("idx")
-        assert len(df) == nr_total and (df["idx"].to_numpy() == np.arange(nr_total)).all(), f"incomplete cache {task}"
-        caches[pred] = (df["score"].to_numpy(), df["latency"].to_numpy())
-    return CachedProcessor(caches, nr_total)
+        caches[pred] = _load_cache(path, nr_total, task)
+        # Added for Extension A (Variant B): optional second scorer, same idx order.
+        path2 = SCORES / f"{task}.{config_tdb.SECOND_SCORER}.parquet"
+        if path2.exists():
+            second[pred] = _load_cache(path2, nr_total, f"{task}.{config_tdb.SECOND_SCORER}")
+    return CachedProcessor(caches, nr_total, second)
 
 
 def get_df_by_name(table_name):

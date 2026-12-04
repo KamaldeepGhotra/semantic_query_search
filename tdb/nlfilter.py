@@ -13,10 +13,12 @@ class CachedProcessor:
     inference latency to the virtual clock, so runtime behaves as if run live.
     """
 
-    def __init__(self, caches, nr_total):
+    def __init__(self, caches, nr_total, second=None):
         # caches: {predicate text: (scores array, latencies array)}
         self.caches = {k: (np.asarray(s, dtype=float), np.asarray(l, dtype=float)) for k, (s, l) in caches.items()}
         self.nr_total = nr_total
+        # Added for Extension A (Variant B): second scorer, {text: (margins, latencies)}; yes iff margin >= 0.
+        self.second = {k: (np.asarray(s, dtype=float), np.asarray(l, dtype=float)) for k, (s, l) in (second or {}).items()}
 
     def get_item(self, idx):
         return idx
@@ -29,6 +31,13 @@ class CachedProcessor:
         idxs = list(idxs_to_process)
         simclock.advance(float(latencies[idxs].sum()) if idxs else 0.0)
         return {idx: float(scores[idx]) for idx in idxs}
+
+    def compute_second(self, text, idxs_to_process):
+        """Added (Variant B): second scorer's yes/no for each idx, charging its cached latency."""
+        margins, latencies = self.second[text]
+        idxs = list(idxs_to_process)
+        simclock.advance(float(latencies[idxs].sum()) if idxs else 0.0)
+        return {idx: bool(margins[idx] >= 0) for idx in idxs}
 
 
 class FilterResultNrs:
@@ -131,6 +140,9 @@ class NLFilter:
             )  # if self.col.datatype == DataType.IMG else 0.1
         # Store information for count per ordering.
         self.ordering_to_cnt = {}
+        # Added (Variant B): items where Gemma (score >= 0) and the second scorer disagree. Always empty
+        # when config_tdb.VARIANT_B is False, so every method below behaves exactly as before.
+        self.disputed = set()
 
     @property
     def lower(self):
@@ -181,6 +193,9 @@ class NLFilter:
                 self.ordering_to_cnt.get(ordering, 0) + nr_newly_processed
             )
         self.idx_to_score.update(idx_to_score_new)
+        if config_tdb.VARIANT_B and idx_to_score_new:
+            second_yes = self.col.processor.compute_second(self.text, idx_to_score_new.keys())
+            self.disputed.update(idx for idx, score in idx_to_score_new.items() if (score >= 0) != second_yes[idx])
         if self._lower is None:
             self._min_score = min(self.idx_to_score.values())
         if self._upper is None:
@@ -254,11 +269,11 @@ class NLFilter:
 
     def true_idxs(self):
         idxs = {idx for idx, score in self.idx_to_score.items() if score >= self.upper}
-        return idxs
+        return idxs - self.disputed
 
     def false_idxs(self):
         idxs = {idx for idx, score in self.idx_to_score.items() if score <= self.lower}
-        return idxs
+        return idxs - self.disputed
 
     def unsure_idxs(self):
         idxs = {
@@ -266,7 +281,7 @@ class NLFilter:
             for idx, score in self.idx_to_score.items()
             if self.lower < score < self.upper
         }
-        return idxs
+        return idxs | self.disputed
 
     def idxs_tfu(self):
         return FilterResult(
@@ -285,6 +300,12 @@ class NLFilter:
         )
 
     def nrs_with_temp_bounds(self, lower, upper):
+        if self.disputed:  # Added (Variant B): disputed items stay unsure under any thresholds.
+            d = self.disputed
+            nr_t = sum(1 for idx, score in self.idx_to_score.items() if score >= upper and idx not in d)
+            nr_f = sum(1 for idx, score in self.idx_to_score.items() if score <= lower and idx not in d)
+            nr_u = len(self.idx_to_score) - nr_t - nr_f
+            return FilterResultNrs(nr_t, nr_f, nr_u, self.col.processor.nr_total, self.ordering_to_cnt)
         nr_t = sum(1 for score in self.idx_to_score.values() if score >= upper)
         nr_f = sum(1 for score in self.idx_to_score.values() if score <= lower)
         nr_u = sum(1 for score in self.idx_to_score.values() if lower < score < upper)

@@ -3,6 +3,8 @@ import time
 import math
 st = None  # GUI disabled in benchmark port
 
+from sqlglot import exp
+
 import config_tdb
 from constraint import TDBMetric
 from optimizer import CostOptimizer
@@ -10,6 +12,27 @@ from datatype import DataType
 from nlfilter import NLFilter
 from stats import NLDatabaseInfo
 from query import NLQueryInfo
+
+
+def exact_avg_bounds(sum_l, cnt_l, hist):
+    """Added (FIXES). Exact range of avg over a set S with L <= S <= U: L has sum sum_l and count cnt_l, and
+    hist lists (value, count) for the rows in U but not in L. The lowest average adds undecided values in
+    ascending order while they are below the running mean (the highest: descending, while above).
+    The authors' (sum_L / count_U, sum_U / count_L) is looser and can leave [min, max]."""
+    hist = sorted((float(v), int(c)) for v, c in hist if c)
+    if cnt_l == 0 and not hist:
+        return float('-inf'), float('inf')
+
+    def extreme(values, lowest):
+        s, n = float(sum_l), int(cnt_l)
+        for v, c in values:
+            if n == 0 or (v < s / n if lowest else v > s / n):
+                s, n = s + v * c, n + c
+            else:
+                break
+        return s / n
+
+    return extreme(hist, True), extreme(hist[::-1], False)
 
 
 def is_aggregate(select_str):
@@ -111,20 +134,27 @@ class NLDatabase:
 
     # TODO: Check whether there is a better class for containing this method.
     def get_sql_sids(self, fid, col_name, table_name, asc_desc, nr_to_process, nl_filter):
+        # Added: ", sid" breaks ties deterministically (DuckDB's parallel sort otherwise picks a different
+        # subset of tied items on every run).
         if table_name != nl_filter.col.table:
             col1, col2 = self._get_relationship_cols(table_name, nl_filter.col.table)
+            # Added: was SELECT DISTINCT sid ... ORDER BY {col_name}, which DuckDB runs as GROUP BY sid with an
+            # arbitrary first() value per item, so the chosen items changed between identical runs. Use the item's
+            # extreme value in the sort direction, and sid as a tie-break.
+            agg = 'max' if asc_desc == 'DESC' else 'min'
             sql_sids = f"""
-            SELECT DISTINCT sid
+            SELECT sid
             FROM (SELECT sid, {col2} FROM {nl_filter.col.table}, scores{fid} WHERE {nl_filter.col.name} = scores{fid}.sid AND score IS NULL) AS temp_scores,
             {table_name}
             WHERE {table_name}.{col1} = temp_scores.{col2}
-            ORDER BY {table_name}.{col_name} {asc_desc}
+            GROUP BY sid
+            ORDER BY {agg}({table_name}.{col_name}) {asc_desc}, sid
             LIMIT {nr_to_process}"""
         else:
             sql_sids = f"""
             SELECT DISTINCT sid
             FROM (SELECT sid, {col_name} FROM {nl_filter.col.table}, scores{fid} WHERE {nl_filter.col.name} = scores{fid}.sid AND score IS NULL) AS temp_scores
-            ORDER BY {col_name} {asc_desc}
+            ORDER BY {col_name} {asc_desc}, sid
             LIMIT {nr_to_process}"""
         return sql_sids
 
@@ -169,6 +199,9 @@ class NLDatabase:
             self.execute_sql(
                 f"UPDATE scores{fid} SET processed=TRUE, score=(CASE sid {' '.join(f'WHEN {key} THEN {val}' for key, val in idx_to_score_new.items())} ELSE score END) WHERE sid IN ({', '.join(str(key) for key in idx_to_score_new.keys())})",
                 result_info)
+            new_disputed = [key for key in idx_to_score_new if key in nl_filter.disputed]
+            if config_tdb.VARIANT_B and new_disputed:  # added (Variant B)
+                self.execute_sql(f"UPDATE scores{fid} SET disputed=TRUE WHERE sid IN ({', '.join(str(key) for key in new_disputed)})", result_info)
             # self.con.executemany(f"UPDATE scores{fid} SET score=?, processed=TRUE WHERE sid=?", [[val, key] for key, val in idx_to_score_new.items()])
 
     def profile(self, query, ground_truths=None):
@@ -195,6 +228,8 @@ class NLDatabase:
             INSERT INTO scores{fid} SELECT {nl_filter.col.name}, NULL, FALSE
             FROM (SELECT {nl_filter.col.name}, score FROM {nl_filter.col.table} LEFT JOIN scores{fid} ON {nl_filter.col.table}.{nl_filter.col.name} = scores{fid}.sid) AS temp_scores
             WHERE score IS NULL""", result_info)
+            if config_tdb.VARIANT_B:  # added (Variant B): items where Gemma and the second scorer disagree
+                self.execute_sql(f"ALTER TABLE scores{fid} ADD COLUMN disputed BOOLEAN DEFAULT FALSE", result_info)
         # Get all possible orderings.
         possible_orderings = [('uniform',)]
         for col_name in query.cols:
@@ -249,8 +284,18 @@ class NLDatabase:
             result_info['is_last'] = False
         action_queue = []
         no_improvement = False
+        # Added (FIXES): stop when the greedy optimizer has nothing left to do, or when actions stop changing
+        # anything; otherwise an unreachable error target crashes (assert in optimize) or loops forever.
+        force_stop, stall_cnt, last_state = False, 0, None
         while True:
             error, lus = self.query_to_compute_error(query, nl_filters, print_error=True, result_info=result_info)
+            if config_tdb.FIXES:
+                state = (sum(len(f.idx_to_score) for f in nl_filters), tuple(lus))
+                stall_cnt = stall_cnt + 1 if state == last_state else 0
+                last_state = state
+                if stall_cnt >= 10:
+                    force_stop = True
+                    result_info['stop_reason'] = 'stalled'
             cur_nr_feedbacks = sum(result_info['feedback'])
             cur_runtime = time.time() - start_time
             if config_tdb.GUI:
@@ -263,7 +308,7 @@ class NLDatabase:
                     result_info['lus'] = lus
                     yield result_info
 
-            if not (
+            if not force_stop and not (
                 constraint.metric == TDBMetric.ERROR and error <= constraint.threshold
             ) and (
                 (optimizer_mode == "local" and not no_improvement)
@@ -295,6 +340,10 @@ class NLDatabase:
                         max_nr_total = max([self.info.tables[name].nr_rows for name in query.tables])
                         actions = optimizer.optimize(query_info, nl_filters, max_nr_total, look_ahead, constraint, cur_nr_feedbacks, cur_runtime)
                         action_queue.extend(actions)
+                        if config_tdb.FIXES and not actions:  # added (FIXES)
+                            force_stop = True
+                            result_info['stop_reason'] = 'no_actions'
+                            continue
                     else:
                         raise ValueError(f'No such optimizer mode: {optimizer_mode}')
                     end_optimize = time.time()
@@ -339,7 +388,7 @@ class NLDatabase:
             # When error below the given constraint.
             else:
                 # Resort to greedy method if error constraint not satisfied.
-                if optimizer_mode == 'local' and constraint.metric == TDBMetric.ERROR and error > constraint.threshold:
+                if not force_stop and optimizer_mode == 'local' and constraint.metric == TDBMetric.ERROR and error > constraint.threshold:
                     print(f'Resort to greedy method due to error constraint not satisfied: {error}')
                     result_info['error_before_post'] = error  # added for Table 5
                     optimizer_mode = ('cost', 1)
@@ -349,6 +398,8 @@ class NLDatabase:
                 error, lus = self.query_to_compute_error(query, nl_filters, print_error=True, print_result=True, result_info=result_info)
                 result_info['error'] = error
                 result_info['lus'] = lus
+                result_info['target_met'] = constraint.satisfies(error, sum(result_info['feedback']), time.time() - start_time, len(nl_filters))  # added
+                result_info.setdefault('stop_reason', 'target_met' if result_info['target_met'] else 'optimizer_done')
                 break
 
         # print('==========NL FILTER RESULTS==========')
@@ -402,11 +453,17 @@ class NLDatabase:
                             l = u
                             u = temp_val
                         lus.append((l, u))
+            avg_cols = [sel.this.alias_or_name for sel in query.parsed.selects if type(sel) is exp.Avg]
             for idx in range(nr_non_avgs, nr_selects, 2):
                 l_s = result_l[0][idx]
                 u_s = result_u[0][idx]
                 l_c = result_l[0][idx + 1]
                 u_c = result_u[0][idx + 1]
+                if config_tdb.FIXES and len(nl_filters) == 1:  # added (FIXES): exact AVG bounds
+                    col_name = avg_cols[(idx - nr_non_avgs) // 2]
+                    hist = self.execute_sql(query.to_undecided_hist_sql(nl_filters, thresholds, col_name), result_info).fetchall()
+                    lus.append(exact_avg_bounds(l_s or 0, l_c or 0, hist))
+                    continue
                 if l_s is None or u_s is None or l_c is None or u_c is None or l_c == 0 or u_c == 0:
                     lus.append((float('-inf'), float('inf')))
                 else:

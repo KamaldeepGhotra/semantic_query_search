@@ -2,6 +2,8 @@ import re
 
 from sqlglot import parse_one, exp
 
+import config_tdb
+
 
 class NLQuery:
     """Query object with support for natural language predicates on unstructured data.
@@ -34,6 +36,9 @@ class NLQuery:
             lower, upper = thresholds[fid]
             predicate_l = f"scores{fid}.score >= {upper}"
             predicate_u = f"(scores{fid}.score IS NULL OR scores{fid}.score > {lower})"
+            if config_tdb.VARIANT_B:  # added (Variant B): disputed items are false in L, true in U
+                predicate_l = f"(scores{fid}.score >= {upper} AND NOT scores{fid}.disputed)"
+                predicate_u = f"(scores{fid}.score IS NULL OR scores{fid}.score > {lower} OR scores{fid}.disputed)"
             prev_str = self.arg_strs[fid]
             sql_l = sql_l.replace(prev_str, predicate_l)
             sql_u = sql_u.replace(prev_str, predicate_u)
@@ -53,6 +58,25 @@ class NLQuery:
         sql_l = parsed_l.sql()
         sql_u = parsed_u.sql()
         return sql_l, sql_u, len(avgs)
+
+    def to_undecided_hist_sql(self, nl_filters, thresholds, col_name):
+        """Added (FIXES, exact AVG bounds): value histogram of col_name over rows that are in the upper-bound
+        set but not in the lower-bound set (possibly true, not definitely true). Single NL predicate only."""
+        assert len(nl_filters) == 1
+        lower, upper = thresholds[0]
+        sql_l, sql_u, _ = self.to_lower_upper_sqls(nl_filters, thresholds)
+        pred_l = f"scores0.score >= {upper}"
+        pred_u = f"(scores0.score IS NULL OR scores0.score > {lower})"
+        if config_tdb.VARIANT_B:
+            pred_l = f"(scores0.score >= {upper} AND NOT scores0.disputed)"
+            pred_u = f"(scores0.score IS NULL OR scores0.score > {lower} OR scores0.disputed)"
+        # COALESCE: an unprocessed row has a NULL score, so pred_l is NULL there and NOT would drop the row.
+        predicate = f"({pred_u} AND NOT COALESCE({pred_l}, FALSE))"
+        parsed = parse_one(self.sql.replace(self.arg_strs[0], predicate)).from_('scores0').where(
+            f"scores0.sid = {nl_filters[0].col.name}")
+        parsed = parsed.select(col_name, append=False)
+        parsed.set('limit', None)
+        return f"SELECT {col_name} AS v, count(*) AS c FROM ({parsed.sql()}) AS undecided WHERE {col_name} IS NOT NULL GROUP BY {col_name}"
 
     def __repr__(self):
         return str(self.__class__) + ": " + str(self.__dict__)
